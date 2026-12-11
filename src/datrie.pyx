@@ -43,6 +43,10 @@ cdef class BaseTrie:
 
     cdef AlphaMap alpha_map
     cdef cdatrie.Trie *_c_trie
+    # Number of keys currently stored in the trie. Kept in sync by every
+    # mutating operation so that __len__ is O(1) instead of enumerating all
+    # entries.
+    cdef Py_ssize_t _num_keys
 
     def __init__(self, alphabet=None, ranges=None, AlphaMap alpha_map=None, _create=True):
         """
@@ -53,6 +57,8 @@ cdef class BaseTrie:
         or ``alpha_map`` (:class:`datrie.AlphaMap` instance).
         """
         if self._c_trie is not NULL:
+            # Already initialised (e.g. called again from a subclass);
+            # the key count matches the existing contents.
             return
 
         if not _create:
@@ -97,6 +103,7 @@ cdef class BaseTrie:
 
         cdatrie.trie_free(self._c_trie)
         self._c_trie = _c_trie
+        self._num_keys = 0
 
     cpdef bint is_dirty(self):
         """
@@ -147,6 +154,7 @@ cdef class BaseTrie:
         """
         cdef BaseTrie trie = cls(_create=False)
         trie._c_trie = _load_from_file(f)
+        trie._num_keys = trie._count_entries()
         return trie
 
     def __reduce__(self):
@@ -163,6 +171,7 @@ cdef class BaseTrie:
             f.flush()
             f.seek(0)
             self._c_trie = _load_from_file(f)
+        self._num_keys = self._count_entries()
 
     def __setitem__(self, unicode key, cdatrie.TrieData value):
         self._setitem(key, value)
@@ -170,7 +179,14 @@ cdef class BaseTrie:
     cdef void _setitem(self, unicode key, cdatrie.TrieData value):
         cdef cdatrie.AlphaChar* c_key = new_alpha_char_from_unicode(key)
         try:
-            cdatrie.trie_store(self._c_trie, c_key, value)
+            # Store-if-absent tells us whether the key was new, so the cached
+            # key count can be maintained without an extra lookup on insert.
+            if cdatrie.trie_store_if_absent(self._c_trie, c_key, value):
+                self._num_keys += 1
+            else:
+                # The key already exists (or the key contains characters
+                # outside the alphabet, in which case storing also fails).
+                cdatrie.trie_store(self._c_trie, c_key, value)
         finally:
             free(c_key)
 
@@ -227,19 +243,70 @@ cdef class BaseTrie:
 
         if not found:
             raise KeyError(key)
+        self._num_keys -= 1
 
     @staticmethod
     cdef int len_enumerator(cdatrie.AlphaChar *key, cdatrie.TrieData key_data,
                             void *counter_ptr):
-        (<int *>counter_ptr)[0] += 1
+        (<Py_ssize_t *>counter_ptr)[0] += 1
         return True
 
-    def __len__(self):
-        cdef int counter = 0
+    cdef Py_ssize_t _count_entries(self):
+        cdef Py_ssize_t counter = 0
         cdatrie.trie_enumerate(self._c_trie,
                                <cdatrie.TrieEnumFunc>(self.len_enumerator),
                                &counter)
         return counter
+
+    def __len__(self):
+        return self._num_keys
+
+    cdef bint _eq(self, BaseTrie other) except -1:
+        """
+        Compare this trie with ``other`` by entries, independent of the
+        internal double-array layout and insertion order.
+
+        All keys of ``self`` are looked up in ``other`` at the C level and
+        their values compared; identical key counts are checked first, so the
+        two tries are equal iff they hold the same key/value pairs.
+        """
+        cdef cdatrie.TrieState* state
+        cdef cdatrie.TrieIterator* iter
+        cdef cdatrie.AlphaChar* key
+        cdef cdatrie.TrieData data_a, data_b
+        cdef bint found
+
+        if self._num_keys != other._num_keys:
+            return False
+
+        state = cdatrie.trie_root(self._c_trie)
+        if state is NULL:
+            raise MemoryError()
+        iter = cdatrie.trie_iterator_new(state)
+        if iter is NULL:
+            cdatrie.trie_state_free(state)
+            raise MemoryError()
+
+        try:
+            while cdatrie.trie_iterator_next(iter):
+                key = cdatrie.trie_iterator_get_key(iter)
+                if key is NULL:
+                    raise MemoryError()
+                try:
+                    data_a = cdatrie.trie_iterator_get_data(iter)
+                    found = cdatrie.trie_retrieve(other._c_trie, key, &data_b)
+                finally:
+                    free(key)
+
+                if not found:
+                    return False
+                if self._index_to_value(data_a) != other._index_to_value(data_b):
+                    return False
+
+            return True
+        finally:
+            cdatrie.trie_iterator_free(iter)
+            cdatrie.trie_state_free(state)
 
     def __richcmp__(self, other, int op):
         if op == 2:    # ==
@@ -248,12 +315,7 @@ cdef class BaseTrie:
             elif not isinstance(other, BaseTrie):
                 return False
 
-            for key in self:
-                if self[key] != other[key]:
-                    return False
-
-            # XXX this can be written more efficiently via explicit iterators.
-            return len(self) == len(other)
+            return self._eq(<BaseTrie>other)
         elif op == 3:  # !=
             return not (self == other)
 
@@ -272,7 +334,8 @@ cdef class BaseTrie:
             if found:
                 return data
             else:
-                cdatrie.trie_store(self._c_trie, c_key, value)
+                if cdatrie.trie_store(self._c_trie, c_key, value):
+                    self._num_keys += 1
                 return value
         finally:
             free(c_key)
@@ -676,6 +739,7 @@ cdef class Trie(BaseTrie):
             f.seek(0)
             self._c_trie = _load_from_file(f)
             self._values = pickle.load(f)
+        self._num_keys = self._count_entries()
 
     def __getitem__(self, unicode key):
         cdef cdatrie.TrieData index = self._getitem(key)

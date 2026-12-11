@@ -2,6 +2,7 @@
 
 from __future__ import absolute_import, unicode_literals
 
+import os
 import pickle
 import random
 import string
@@ -174,6 +175,63 @@ def test_trie_comparison():
         trie < other  # same for other comparisons
 
 
+def test_trie_comparison_order_independent():
+    # Equality is defined over key/value pairs, not the internal layout,
+    # so insertion order of the same pairs must not matter.
+    keys = ['foo', 'f', 'faa', 'bar', 'foobar', 'baz']
+    trie = datrie.Trie(string.ascii_lowercase)
+    other = datrie.Trie(string.ascii_lowercase)
+    for i, key in enumerate(keys):
+        trie[key] = i
+    for i, key in enumerate(reversed(keys)):
+        other[key] = len(keys) - 1 - i
+    assert trie == other
+    assert other == trie
+    assert not (trie != other)
+
+    # Same number of keys but different key sets must not compare equal.
+    third = datrie.Trie(string.ascii_lowercase)
+    for key in keys[:-1]:
+        third[key] = keys.index(key)
+    third['quux'] = 99
+    assert len(third) == len(trie)
+    assert trie != third
+    assert third != trie
+
+    # Different number of keys with a shared prefix: shorter is not equal.
+    shorter = datrie.Trie(string.ascii_lowercase)
+    for key in keys[:-1]:
+        shorter[key] = keys.index(key)
+    assert trie != shorter
+    assert shorter != trie
+
+    # Empty tries of different alphabets compare equal (no entries).
+    assert datrie.Trie(string.ascii_lowercase) == datrie.Trie('a')
+
+    # Values are compared by their Python equality, not identity.
+    a = datrie.Trie(string.ascii_lowercase)
+    b = datrie.Trie(string.ascii_lowercase)
+    a['k'] = [1, 2]
+    b['k'] = [1, 2]
+    assert a == b
+    b['k'] = [1, 3]
+    assert a != b
+
+
+def test_trie_comparison_base_trie():
+    keys = ['foo', 'bar', 'baz']
+    trie = datrie.BaseTrie(string.ascii_lowercase)
+    other = datrie.BaseTrie(string.ascii_lowercase)
+    for i, key in enumerate(keys):
+        trie[key] = i
+    for key in reversed(keys):
+        other[key] = keys.index(key)
+    assert trie == other
+
+    other['bar'] = 42
+    assert trie != other
+
+
 def test_trie_update():
     trie = datrie.Trie(string.ascii_lowercase)
     trie.update([("foo", 42)])
@@ -217,6 +275,103 @@ def test_trie_len():
     # Calling len on an empty trie caused segfault, see #17 on GitHub.
     trie = datrie.Trie(string.ascii_lowercase)
     assert len(trie) == 0
+
+
+def test_trie_len_tracks_mutations():
+    trie = datrie.Trie(string.ascii_lowercase)
+
+    trie['foo'] = 1
+    trie['bar'] = 2
+    assert len(trie) == 2
+
+    # Overwriting an existing key must not change the count.
+    trie['foo'] = 3
+    assert len(trie) == 2
+
+    trie['baz'] = 4
+    assert len(trie) == 3
+
+    # setdefault only counts actual insertions.
+    assert trie.setdefault('foo', 5) == 3
+    assert len(trie) == 3
+    assert trie.setdefault('qux', 6) == 6
+    assert len(trie) == 4
+
+    del trie['bar']
+    assert len(trie) == 3
+
+    assert trie.pop('baz') == 4
+    assert len(trie) == 2
+
+    # Failed operations leave the count untouched.
+    with pytest.raises(KeyError):
+        del trie['missing']
+    assert len(trie) == 2
+
+    # Reloading a trie recomputes the count from its actual contents.
+    for word in ('a', 'ab', 'abc'):
+        trie[word] = word
+    assert len(trie) == 5
+
+    trie.clear()
+    assert len(trie) == 0
+
+    # ... and stays correct afterwards.
+    trie['x'] = 1
+    assert len(trie) == 1
+
+    fd, path = tempfile.mkstemp()
+    os.close(fd)
+    try:
+        trie.save(path)
+        loaded = datrie.Trie.load(path)
+    finally:
+        os.remove(path)
+    assert len(loaded) == 1
+
+
+def test_trie_len_after_pickle():
+    trie = datrie.Trie(string.ascii_lowercase)
+    for word in ('foo', 'bar', 'baz', 'foo'):
+        trie[word] = word
+
+    cloned = pickle.loads(pickle.dumps(trie))
+    assert len(cloned) == 3
+    assert cloned == trie
+
+
+def test_trie_len_base_trie():
+    trie = datrie.BaseTrie(string.ascii_lowercase)
+    for i, word in enumerate(['foo', 'bar', 'baz']):
+        trie[word] = i
+    trie['foo'] = 42
+    assert len(trie) == 3
+    del trie['bar']
+    assert len(trie) == 2
+
+    cloned = pickle.loads(pickle.dumps(trie))
+    assert len(cloned) == 2
+
+
+def test_trie_len_at_scale():
+    # __len__ must not depend on the number of stored keys: it should stay
+    # constant-time as the trie grows.
+    trie = datrie.Trie(string.ascii_lowercase)
+    words = ['w' + _to_letters(i) for i in range(1000)]
+    for i, word in enumerate(words):
+        trie[word] = i
+        assert len(trie) == i + 1
+    assert len(trie) == 1000
+
+
+def _to_letters(n):
+    letters = string.ascii_lowercase
+    digits = []
+    n += 1
+    while n:
+        n, rem = divmod(n - 1, len(letters))
+        digits.append(letters[rem])
+    return ''.join(reversed(digits))
 
 
 def test_setdefault():
